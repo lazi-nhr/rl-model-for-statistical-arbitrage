@@ -1,0 +1,12 @@
+numpy
+pandas
+pyarrow
+gdown
+gymnasium 
+stable-baselines3 
+torch
+matplotlib 
+tensorboard 
+tqdm 
+psutil
+gdown

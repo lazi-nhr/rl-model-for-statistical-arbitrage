@@ -24,6 +24,13 @@ import pytz
 from gdown import download as gdown_download
 from tqdm import tqdm
 
+# Import config for outlier handling
+try:
+    from config import CONFIG
+except ImportError:
+    CONFIG = {"ENV": {}}
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -140,8 +147,23 @@ def create_feature_panel(
     asset_pairs: list[tuple[str, str]],
     pair_feature_format: str,
     timestamp_col: str | None = "datetime",
+    forward_fill: bool | None = None,
+    drop_na_after_ffill: bool | None = None,
 ) -> pd.DataFrame:
-    """Assemble a MultiIndex feature panel."""
+    """Assemble a MultiIndex feature panel.
+
+    ``forward_fill`` / ``drop_na_after_ffill`` default to the values in
+    ``CONFIG["DATA"]``. Forward-filling fills interior gaps (e.g. a feature's
+    rolling-window warm-up or sporadic missing bars) so that per-pair interval
+    validity is governed by whether the pair has *started*, not by isolated
+    NaNs. Without this the strict validity filter discards almost every
+    interval and the experiment collapses to a single pair.
+    """
+    data_cfg = CONFIG.get("DATA", {}) if isinstance(CONFIG, dict) else {}
+    if forward_fill is None:
+        forward_fill = data_cfg.get("forward_fill", True)
+    if drop_na_after_ffill is None:
+        drop_na_after_ffill = data_cfg.get("drop_na_after_ffill", True)
     if timestamp_col and timestamp_col in df.columns:
         wdf = df.set_index(timestamp_col)
     else:
@@ -174,6 +196,16 @@ def create_feature_panel(
 
     panel = pd.concat(series, axis=1)
     panel.columns = pd.MultiIndex.from_tuples(cols, names=["asset", "feature"])
+
+    if forward_fill:
+        # Forward-fill only (past -> present); never introduces look-ahead.
+        panel = panel.sort_index().ffill()
+    if drop_na_after_ffill:
+        # Drop only leading rows that are still entirely empty (before any data
+        # exists). Per-pair leading NaNs that remain are handled correctly by
+        # is_timeframe_valid, which evaluates each (pair, interval) separately.
+        panel = panel.dropna(how="all")
+
     return panel
 
 
@@ -277,7 +309,14 @@ def is_timeframe_valid(
     feature_name: str,
     pair_feature_format: str,
     timestamp_col: str | None = "datetime",
+    max_nan_frac: float = 0.0,
 ) -> bool:
+    """Validity of a (pair, interval).
+
+    ``max_nan_frac`` is the fraction of NaNs tolerated in the feature column
+    over the window (default 0.0 = the original strict behaviour). A small
+    tolerance is a robustness backstop for residual gaps after forward-filling.
+    """
     # Construct column identifier
     pair_str = f"{pair[0]}_{pair[1]}"
     
@@ -295,21 +334,104 @@ def is_timeframe_valid(
     mask = (ts >= start) & (ts < end)
     if mask.sum() == 0:
         return False
-    return not df.loc[mask, col].isna().any()
+    sub = df.loc[mask, col]
+    if len(sub) == 0:
+        return False
+    return float(sub.isna().mean()) <= max_nan_frac
 
 
 # ---------------------------------------------------------------------------
 # State tensor construction
 # ---------------------------------------------------------------------------
 
-def build_state_tensor_for_interval(
+class WindowedX:
+    """Lazy windowed view over a compact 2-D feature panel.
+
+    The state tensor the env consumes is, per sample, an ``(n_features,
+    lookback)`` window of consecutive feature rows. Materializing every window
+    explodes storage ~``lookback``× because consecutive samples overlap by
+    ``lookback - 1`` rows (at 1m this is ~150-200 GB and does not fit on disk).
+    Instead we keep each interval's feature rows ONCE in ``F`` (shape
+    ``(M, n_features)``) plus a per-sample ``win_start`` index; the window for
+    sample ``i`` is ``F[win_start[i] : win_start[i] + lookback].T``.
+
+    This object quacks like the old float32 array of shape ``(n_samples, 1,
+    n_features, lookback)`` for every access pattern the pipeline uses:
+
+      * ``.shape`` / ``.dtype`` / ``.ndim`` / ``len()``
+      * sample selection ``X[idx]`` (int array / bool mask / slice) -> sub-view
+      * window read ``X[i, 0, :, :]``  -> ``(n_features, lookback)`` float32
+      * scalar read ``X[i, 0, j, -1]`` -> float
+
+    ``F`` is shared (never copied) across sub-views and, via memmap, across
+    processes — only the small ``win_start`` array differs between splits.
+    """
+
+    def __init__(self, F, win_start, lookback):
+        self.F = F                                          # (M, n_features) float32
+        self.win_start = np.asarray(win_start, dtype=np.int64)
+        self.lookback = int(lookback)
+        self.dtype = np.dtype(np.float32)
+
+    @property
+    def n_features(self):
+        return int(self.F.shape[1])
+
+    @property
+    def shape(self):
+        return (len(self.win_start), 1, self.n_features, self.lookback)
+
+    @property
+    def ndim(self):
+        return 4
+
+    @property
+    def nbytes(self):
+        # Footprint of what's actually stored (panel + index), not the
+        # would-be expanded windows.
+        return int(np.asarray(self.F).nbytes) + int(self.win_start.nbytes)
+
+    def __len__(self):
+        return len(self.win_start)
+
+    def _window(self, i):
+        s = int(self.win_start[i])
+        # (lookback, n_features) -> (n_features, lookback)
+        return np.asarray(self.F[s : s + self.lookback]).T.astype(np.float32, copy=False)
+
+    def __getitem__(self, key):
+        # Sample-subset selection: X[idx] (slice / int array / bool mask).
+        if not isinstance(key, tuple):
+            if isinstance(key, (int, np.integer)):
+                return self._window(int(key))[None, :, :]
+            return WindowedX(self.F, self.win_start[key], self.lookback)
+        # Element / window access: X[i, slot, ...]. Slot (key[1]) is always 0.
+        win = self._window(int(key[0]))                     # (n_features, lookback)
+        rest = key[2:]
+        return win if not rest else win[rest]
+
+
+def build_feature_panel_for_interval(
     panel: pd.DataFrame,
     pair: tuple,
     start: pd.Timestamp,
     end: pd.Timestamp,
     lookback: int,
 ) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[list]]:
-    """Build (X, R, VOL, timestamps) for one interval / pair."""
+    """Compact per-interval feature panel + per-sample returns/vol/timestamps.
+
+    Returns ``(F, R, VOL, timestamps)`` where:
+      * ``F``   : ``(window_len, n_feats)`` float32 — the interval's feature rows
+        ONCE, columns ordered ``pair_feats | asset1_feats | asset2_feats``.
+      * ``R``   : ``(n_samples, 2)`` per-sample log returns (``n_samples =
+        window_len - lookback``).
+      * ``VOL`` : ``(n_samples, 1)``.
+      * ``timestamps`` : list of length ``n_samples``.
+
+    Sample ``i``'s state window is ``F[i : i + lookback].T`` — i.e. exactly the
+    ``X[i, 0, :, :]`` the expanded builder produced — so this is the compact
+    on-disk source that :class:`WindowedX` slices at read time.
+    """
     asset1, asset2 = pair
     pair_str = f"{asset1}_{asset2}"
 
@@ -331,38 +453,40 @@ def build_state_tensor_for_interval(
     if "close" not in a1_feats or "close" not in a2_feats:
         return None, None, None, None
 
-    all_feat_names = pair_feats + [f"{asset1}_{f}" for f in a1_feats] + [f"{asset2}_{f}" for f in a2_feats]
-    n_feats = len(all_feat_names)
-
     # Ensure start and end are timezone-aware UTC Timestamps
     start = pd.Timestamp(start)
     start = start.tz_convert("UTC") if start.tz else start.tz_localize("UTC")
     end = pd.Timestamp(end)
     end = end.tz_convert("UTC") if end.tz else end.tz_localize("UTC")
-    
-    # End-exclusive mask to match interval logic used elsewhere.
-    mask = (panel.index >= start) & (panel.index < end)
-    wdata = panel.loc[mask, all_cols]
-    wts = panel.index[mask]
 
-    if len(wdata) < lookback + 1:
+    # End-exclusive window on the (sorted) panel index. searchsorted is
+    # O(log n) vs. the O(n) full-index boolean scan this used to do on *every*
+    # (pair, interval) call — at 1m that scan dominated build time, since each
+    # pair has hundreds of daily windows and the index is ~500k rows. Fall back
+    # to a boolean mask if the index isn't monotonic (searchsorted needs it).
+    idx = panel.index
+    if idx.is_monotonic_increasing:
+        lo = int(idx.searchsorted(start, side="left"))
+        hi = int(idx.searchsorted(end, side="left"))
+        sub = panel.iloc[lo:hi]
+    else:
+        m = (idx >= start) & (idx < end)
+        sub = panel.loc[m]
+    wts = sub.index
+
+    if len(sub) < lookback + 1:
         return None, None, None, None
 
-    vals = wdata.values
-    n_samples = len(wdata) - lookback
-
-    X = np.zeros((n_samples, 1, n_feats, lookback), dtype=np.float32)
-    R = np.zeros((n_samples, 2), dtype=np.float32)
-    VOL = np.zeros((n_samples, 1), dtype=np.float32)
+    vals = sub[all_cols].to_numpy()
+    n_samples = len(sub) - lookback
 
     col_idx = {c: i for i, c in enumerate(all_cols)}
-    feat_idxs = []
-    for f in pair_feats:
-        feat_idxs.append(col_idx.get((pair_str, f), -1))
-    for f in a1_feats:
-        feat_idxs.append(col_idx.get((asset1, f), -1))
-    for f in a2_feats:
-        feat_idxs.append(col_idx.get((asset2, f), -1))
+    feat_idxs = (
+        [col_idx[(pair_str, f)] for f in pair_feats]
+        + [col_idx[(asset1, f)] for f in a1_feats]
+        + [col_idx[(asset2, f)] for f in a2_feats]
+    )
+    feat_idxs = np.asarray(feat_idxs, dtype=np.int64)
 
     spread_idx = col_idx.get((pair_str, "spreadNorm"), -1)
     spread_vol_idx = col_idx.get((pair_str, "spreadNormVol"), -1)
@@ -371,45 +495,62 @@ def build_state_tensor_for_interval(
 
     eps = 1e-12
 
-    for t in range(n_samples):
-        for j, fi in enumerate(feat_idxs):
-            if fi != -1:
-                w = vals[t : t + lookback, fi]
-                # Ensure tensors are numerically safe even if upstream features have gaps.
-                X[t, 0, j, :] = np.nan_to_num(
-                    w,
-                    nan=0.0,
-                    posinf=1e6,
-                    neginf=-1e6,
-                )
-        if c1_idx != -1 and c2_idx != -1:
-            # Use log returns (scale-free) rather than raw price differences.
-            p1_prev = float(vals[t + lookback - 1, c1_idx])
-            p1_cur = float(vals[t + lookback, c1_idx])
-            p2_prev = float(vals[t + lookback - 1, c2_idx])
-            p2_cur = float(vals[t + lookback, c2_idx])
+    # ----- Compact feature panel (window_len, n_feats) -----
+    # Feature columns in pair|asset1|asset2 order. The env reconstructs each
+    # sample's (n_feats, lookback) window by slicing lookback consecutive rows.
+    F = vals[:, feat_idxs].astype(np.float32, copy=True)
+    # Keep tensors numerically safe even if upstream features have gaps.
+    np.nan_to_num(F, copy=False, nan=0.0, posinf=1e6, neginf=-1e6)
 
-            if np.isfinite(p1_prev) and np.isfinite(p1_cur) and p1_prev > 0 and p1_cur > 0:
-                R[t, 0] = float(np.log((p1_cur + eps) / (p1_prev + eps)))
-            else:
-                R[t, 0] = 0.0
+    # ----- Per-step log returns of each leg (scale-free; vectorized) -----
+    R = np.zeros((n_samples, 2), dtype=np.float32)
+    if c1_idx != -1 and c2_idx != -1:
+        for leg, c in ((0, c1_idx), (1, c2_idx)):
+            prices = vals[:, c].astype(np.float64)
+            prev = prices[lookback - 1 : lookback - 1 + n_samples]
+            cur = prices[lookback : lookback + n_samples]
+            ok = np.isfinite(prev) & np.isfinite(cur) & (prev > 0) & (cur > 0)
+            R[ok, leg] = np.log((cur[ok] + eps) / (prev[ok] + eps)).astype(np.float32)
 
-            if np.isfinite(p2_prev) and np.isfinite(p2_cur) and p2_prev > 0 and p2_cur > 0:
-                R[t, 1] = float(np.log((p2_cur + eps) / (p2_prev + eps)))
-            else:
-                R[t, 1] = 0.0
-
-        # Vol proxy used for slippage scaling.
-        # Prefer a dedicated feature if present; otherwise fall back to rolling std of spreadNorm.
-        if spread_vol_idx != -1:
-            v = float(vals[t + lookback - 1, spread_vol_idx])
-            VOL[t, 0] = abs(v) if np.isfinite(v) else 0.0
-        elif spread_idx != -1:
-            w = vals[t : t + lookback, spread_idx]
-            v = float(np.nanstd(w))
-            VOL[t, 0] = v if np.isfinite(v) else 0.0
+    # ----- Vol proxy for slippage scaling (vectorized) -----
+    # Prefer a dedicated feature if present; else fall back to rolling std of spreadNorm.
+    VOL = np.zeros((n_samples, 1), dtype=np.float32)
+    if spread_vol_idx != -1:
+        v = vals[:, spread_vol_idx][lookback - 1 : lookback - 1 + n_samples]
+        VOL[:, 0] = np.where(np.isfinite(v), np.abs(v), 0.0)
+    elif spread_idx != -1:
+        spread_windows = np.lib.stride_tricks.sliding_window_view(
+            vals[:, spread_idx], lookback
+        )[:n_samples]
+        with np.errstate(invalid="ignore"):
+            v = np.nanstd(spread_windows, axis=1)
+        VOL[:, 0] = np.where(np.isfinite(v), v, 0.0)
 
     timestamps = wts[lookback : lookback + n_samples].tolist()
+    return F, R, VOL, timestamps
+
+
+def build_state_tensor_for_interval(
+    panel: pd.DataFrame,
+    pair: tuple,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    lookback: int,
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], Optional[list]]:
+    """Build the *expanded* (X, R, VOL, timestamps) for one interval / pair.
+
+    Back-compat wrapper around :func:`build_feature_panel_for_interval` that
+    materializes the full ``(n_samples, 1, n_feats, lookback)`` window tensor.
+    The build pipeline no longer uses this (it streams the compact panel via
+    :func:`build_all_tensors`); kept for external callers / tests.
+    """
+    F, R, VOL, timestamps = build_feature_panel_for_interval(panel, pair, start, end, lookback)
+    if F is None:
+        return None, None, None, None
+    n_samples = len(R)
+    # (window_len, n_feats) -> (n_samples, n_feats, lookback): windows[i, j, k] = F[i+k, j]
+    windows = np.lib.stride_tricks.sliding_window_view(F, lookback, axis=0)[:n_samples]
+    X = windows[:, None, :, :].astype(np.float32, copy=True)
     return X, R, VOL, timestamps
 
 
@@ -432,60 +573,124 @@ def build_all_tensors(
     """
     ensure_dir(cache_dir or ".")
 
-    all_X, all_R, all_V = [], [], []
     all_timestamps = []
+    pid_chunks = []            # per-sample global pair index (int32, small)
+    win_chunks = []            # per-sample start row into the compact F panel
+    pair_order = []            # "ASSET1_ASSET2" strings in pair-id order
     ticker_set = set()
-    all_features = set()
-    total_samples = 0
+    pairs_with_data = set()
+    total_samples = 0          # number of (pair, interval) samples
+    total_rows = 0             # number of rows written to the compact F panel
+    n_feats = None
 
-    for pair, ivs in tqdm(valid_intervals_per_pair.items(), desc="Building tensors", unit="pair"):
-        ticker_set.update(pair)
-        for start, end in ivs:
-            X, R, V, ts = build_state_tensor_for_interval(panel, pair, start, end, lookback)
-            if X is not None:
-                all_X.append(X)
-                all_R.append(R)
-                all_V.append(V)
+    # Stream each interval's COMPACT feature panel straight to disk. Storing the
+    # expanded (n_samples, 1, n_feats, lookback) windows duplicates every feature
+    # value ~lookback× (consecutive samples overlap by lookback-1 rows) — at 1m
+    # that is ~150-200 GB and does not fit on disk. Instead we write each
+    # interval's (window_len, n_feats) rows ONCE to defi_F_mmap.dat plus a
+    # per-sample win_start index; the env (via WindowedX) slices the window at
+    # read time. This is ~lookback× smaller (~3-4 GB at 1m) and never holds the
+    # whole dataset in RAM (peak ~one interval).
+    streaming = bool(cache_dir)
+    if streaming:
+        fpath = os.path.join(cache_dir, "defi_F_mmap.dat")
+        rp = os.path.join(cache_dir, "defi_R_mmap.dat")
+        vp = os.path.join(cache_dir, "defi_VOL_mmap.dat")
+        pp = os.path.join(cache_dir, "defi_PID_mmap.dat")
+        wp = os.path.join(cache_dir, "defi_WIN_mmap.dat")
+        ff = open(fpath, "wb")
+        fr = open(rp, "wb")
+        fv = open(vp, "wb")
+        fpid = open(pp, "wb")
+        fwin = open(wp, "wb")
+    else:
+        all_F, all_R, all_V = [], [], []
+
+    try:
+        for pair, ivs in tqdm(valid_intervals_per_pair.items(), desc="Building tensors", unit="pair"):
+            ticker_set.update(pair)
+            pair_str = f"{pair[0]}_{pair[1]}"
+            pair_id = len(pair_order)
+            pair_order.append(pair_str)
+            for start, end in ivs:
+                F, R, V, ts = build_feature_panel_for_interval(panel, pair, start, end, lookback)
+                if F is None:
+                    continue
+                n = len(R)                              # samples in this interval
+                win_len = len(F)                        # == n + lookback
+                if n_feats is None:
+                    n_feats = F.shape[1]
+                pid = np.full(n, pair_id, dtype=np.int32)
+                # Sample i's window is F[win_start[i] : win_start[i] + lookback];
+                # within this interval that is the global row offset + i.
+                win_start = (total_rows + np.arange(n, dtype=np.int64))
+                if streaming:
+                    # tobytes() emits C-order regardless of view layout; the
+                    # concatenation of per-interval byte blocks is byte-identical
+                    # to one big C-contiguous array along axis 0.
+                    ff.write(np.ascontiguousarray(F, dtype=np.float32).tobytes())
+                    fr.write(np.ascontiguousarray(R, dtype=np.float32).tobytes())
+                    fv.write(np.ascontiguousarray(V, dtype=np.float32).tobytes())
+                    fpid.write(pid.tobytes())
+                    fwin.write(win_start.tobytes())
+                else:
+                    all_F.append(np.ascontiguousarray(F, dtype=np.float32))
+                    all_R.append(R)
+                    all_V.append(V)
+                pid_chunks.append(pid)
+                win_chunks.append(win_start)
                 all_timestamps.extend(ts)
-                total_samples += len(X)
-                ps = f"{pair[0]}_{pair[1]}"
-                all_features.update(c[1] for c in panel.columns if c[0] == ps)
+                total_samples += n
+                total_rows += win_len
+                pairs_with_data.add(pair_str)
+    finally:
+        if streaming:
+            for f in (ff, fr, fv, fpid, fwin):
+                f.close()
 
-    if not all_X:
+    if total_samples == 0:
         raise ValueError("No valid tensor data created.")
 
-    n_feats = all_X[0].shape[2]
-    lb = all_X[0].shape[3]
+    all_features = set()
+    for ps in pairs_with_data:
+        all_features.update(c[1] for c in panel.columns if c[0] == ps)
 
-    if cache_dir:
-        storage = cache_dir
-        ensure_dir(storage)
-        xp = os.path.join(storage, "defi_X_mmap.dat")
-        rp = os.path.join(storage, "defi_R_mmap.dat")
-        vp = os.path.join(storage, "defi_VOL_mmap.dat")
+    PAIR_IDS = np.concatenate(pid_chunks, axis=0).astype(np.int32)
+    WIN_START = np.concatenate(win_chunks, axis=0).astype(np.int64)
+    del pid_chunks, win_chunks
 
-        X_all = np.memmap(xp, dtype="float32", mode="w+", shape=(total_samples, 1, n_feats, lb))
-        R_all = np.memmap(rp, dtype="float32", mode="w+", shape=(total_samples, 2))
-        V_all = np.memmap(vp, dtype="float32", mode="w+", shape=(total_samples, 1))
-
-        off = 0
-        for cx, cr, cv in zip(all_X, all_R, all_V):
-            n = len(cx)
-            X_all[off : off + n] = cx
-            R_all[off : off + n] = cr
-            V_all[off : off + n] = cv
-            off += n
-        X_all.flush()
-        R_all.flush()
-        V_all.flush()
+    if streaming:
+        # Reopen the freshly written files as memmaps now that the totals (hence
+        # shapes) are known. Data is already on disk; this just maps it.
+        F_all = np.memmap(fpath, dtype="float32", mode="r", shape=(total_rows, n_feats))
+        R_all = np.memmap(rp, dtype="float32", mode="r+", shape=(total_samples, 2))
+        V_all = np.memmap(vp, dtype="float32", mode="r", shape=(total_samples, 1))
     else:
-        X_all = np.concatenate(all_X, axis=0)
+        F_all = np.concatenate(all_F, axis=0)
         R_all = np.concatenate(all_R, axis=0)
         V_all = np.concatenate(all_V, axis=0)
-
-    del all_X, all_R, all_V
+        del all_F, all_R, all_V
     gc.collect()
 
+    # The state tensor is a lazy windowed view over the compact panel: X[i,0,:,:]
+    # = F_all[WIN_START[i] : WIN_START[i] + lookback].T  (n_feats, lookback).
+    X_all = WindowedX(F_all, WIN_START, lookback)
+    lb = lookback
+
+    # Apply outlier handling to returns, then PERSIST the clipped values.
+    # apply_outlier_handling returns a clipped *copy*; the raw returns were
+    # already written + flushed to defi_R_mmap.dat above, so the copy must be
+    # written back into the memmap (and re-flushed) — otherwise the cache keeps
+    # the RAW returns and load_tensors_from_cache serves outliers despite
+    # outlier_handling being enabled. (No-op write-back for the disabled/"none"
+    # path, where apply_outlier_handling returns R_all unchanged.)
+    outlier_cfg = CONFIG.get("ENV", {}).get("outlier_handling", {})
+    R_clipped, outlier_stats = apply_outlier_handling(R_all, outlier_cfg)
+    if R_clipped is not R_all:
+        R_all[:] = R_clipped
+        if hasattr(R_all, "flush"):
+            R_all.flush()
+    
     FEAT_ORDER = sorted(all_features)
     TICKER_ORDER = sorted(ticker_set)
     SAMPLE_TIMESTAMPS = pd.DatetimeIndex(all_timestamps)
@@ -494,12 +699,21 @@ def build_all_tensors(
         "FEAT_ORDER": FEAT_ORDER,
         "TICKER_ORDER": TICKER_ORDER,
         "SAMPLE_TIMESTAMPS": SAMPLE_TIMESTAMPS,
+        "PAIR_ORDER": pair_order,
+        "PAIR_IDS": PAIR_IDS,
+        "N_PAIRS": len(pair_order),
+        # X is a lazy windowed view (WindowedX); X_shape is its logical expanded
+        # shape, while the data actually lives in the compact F panel + win index.
         "X_shape": X_all.shape,
+        "F_shape": (total_rows, n_feats),
+        "WIN_shape": (total_samples,),
         "R_shape": R_all.shape,
         "VOL_shape": V_all.shape if hasattr(V_all, "shape") else (total_samples, 1),
+        "PID_shape": (total_samples,),
         "lookback": lb,
         "n_features": n_feats,
         "created_at": pd.Timestamp.now().isoformat(),
+        "outlier_stats": outlier_stats,
     }
 
     if cache_dir:
@@ -507,11 +721,81 @@ def build_all_tensors(
             cfg_str = json.dumps(config_for_hash, sort_keys=True, default=str)
             meta["config_hash"] = hashlib.md5(cfg_str.encode()).hexdigest()[:12]
             meta["config"] = config_for_hash
+        # Persist everything except the bulky per-sample arrays, which live in
+        # their own memmaps (PAIR_IDS is reloaded from defi_PID_mmap.dat).
+        meta_to_pickle = {k: v for k, v in meta.items() if k != "PAIR_IDS"}
         with open(os.path.join(cache_dir, "tensor_metadata.pkl"), "wb") as f:
-            pickle.dump(meta, f)
+            pickle.dump(meta_to_pickle, f)
 
     print(f"Tensors built: X={X_all.shape}, R={R_all.shape}, VOL={V_all.shape if hasattr(V_all,'shape') else 'N/A'}")
     return X_all, R_all, V_all, meta
+
+
+def apply_outlier_handling(R_all: np.ndarray, config: dict) -> tuple[np.ndarray, dict]:
+    """
+    Apply outlier handling to returns array using winsorization or z-score clipping.
+    
+    Args:
+        R_all: Returns array of shape (n_samples, 2)
+        config: Outlier config dict with keys: enabled, method, percentile_lower, percentile_upper, zscore_threshold
+    
+    Returns:
+        (R_clipped, stats_dict) with clipped returns and statistics
+    """
+    if not config.get("enabled", True):
+        return R_all, {"method": "none", "samples_clipped": 0}
+    
+    R_work = R_all.copy() if isinstance(R_all, np.ndarray) else np.array(R_all, dtype="float32")
+    method = config.get("method", "winsorize")
+    
+    original_min, original_max = np.nanmin(R_work), np.nanmax(R_work)
+    samples_clipped = 0
+    
+    if method == "winsorize":
+        # Percentile-based clipping
+        lower_pct = config.get("percentile_lower", 1)
+        upper_pct = config.get("percentile_upper", 99)
+        
+        lower_bound = np.nanpercentile(R_work, lower_pct)
+        upper_bound = np.nanpercentile(R_work, upper_pct)
+        
+        before_clipped = np.sum(np.isfinite(R_work) & ((R_work < lower_bound) | (R_work > upper_bound)))
+        R_work = np.clip(R_work, lower_bound, upper_bound)
+        samples_clipped = before_clipped
+        
+        method_label = f"winsorize ({lower_pct}-{upper_pct}%ile)"
+        bounds = (lower_bound, upper_bound)
+        
+    elif method == "zscore":
+        # Z-score based clipping
+        threshold = config.get("zscore_threshold", 3.0)
+        mean = np.nanmean(R_work)
+        std = np.nanstd(R_work)
+        
+        lower_bound = mean - threshold * std
+        upper_bound = mean + threshold * std
+        
+        before_clipped = np.sum(np.isfinite(R_work) & ((R_work < lower_bound) | (R_work > upper_bound)))
+        R_work = np.clip(R_work, lower_bound, upper_bound)
+        samples_clipped = before_clipped
+        
+        method_label = f"zscore ({threshold}σ)"
+        bounds = (lower_bound, upper_bound)
+    else:
+        return R_all, {"method": "unknown", "samples_clipped": 0}
+    
+    clipped_min, clipped_max = np.nanmin(R_work), np.nanmax(R_work)
+    
+    stats = {
+        "method": method_label,
+        "samples_clipped": int(samples_clipped),
+        "clipped_pct": 100 * samples_clipped / R_work.size if R_work.size > 0 else 0.0,
+        "original_range": (float(original_min), float(original_max)),
+        "clipped_range": (float(clipped_min), float(clipped_max)),
+        "clip_bounds": (float(bounds[0]), float(bounds[1])),
+    }
+    
+    return R_work, stats
 
 
 def load_tensors_from_cache(
@@ -529,21 +813,114 @@ def load_tensors_from_cache(
         if config_hash and meta.get("config_hash") != config_hash:
             print(f"Config hash mismatch: cached={meta.get('config_hash')}, current={config_hash}")
             return None
-        paths = [
-            os.path.join(cache_dir, "defi_X_mmap.dat"),
-            os.path.join(cache_dir, "defi_R_mmap.dat"),
-            os.path.join(cache_dir, "defi_VOL_mmap.dat"),
-        ]
-        if not all(os.path.exists(p) for p in paths):
+
+        rp = os.path.join(cache_dir, "defi_R_mmap.dat")
+        vp = os.path.join(cache_dir, "defi_VOL_mmap.dat")
+        fp = os.path.join(cache_dir, "defi_F_mmap.dat")
+        wp = os.path.join(cache_dir, "defi_WIN_mmap.dat")
+        xp = os.path.join(cache_dir, "defi_X_mmap.dat")
+        if not (os.path.exists(rp) and os.path.exists(vp)):
             return None
-        X = np.memmap(paths[0], dtype="float32", mode="r", shape=meta["X_shape"])
-        R = np.memmap(paths[1], dtype="float32", mode="r", shape=meta["R_shape"])
-        V = np.memmap(paths[2], dtype="float32", mode="r", shape=meta["VOL_shape"])
+
+        R = np.memmap(rp, dtype="float32", mode="r", shape=meta["R_shape"])
+        V = np.memmap(vp, dtype="float32", mode="r", shape=meta["VOL_shape"])
+
+        # State tensor: new compact format stores a feature panel (F) + per-sample
+        # window-start index (WIN) and exposes a lazy WindowedX. Older caches that
+        # predate this store the fully-expanded X array directly — support both.
+        if os.path.exists(fp) and os.path.exists(wp) and "F_shape" in meta:
+            F = np.memmap(fp, dtype="float32", mode="r", shape=meta["F_shape"])
+            win = np.memmap(wp, dtype="int64", mode="r", shape=meta["WIN_shape"])
+            X = WindowedX(F, np.asarray(win), meta["lookback"])
+        elif os.path.exists(xp):
+            X = np.memmap(xp, dtype="float32", mode="r", shape=meta["X_shape"])
+        else:
+            return None
+
+        # Reattach per-sample pair ids from their own memmap (older caches may
+        # predate this file; fall back to None so callers degrade gracefully).
+        pid_path = os.path.join(cache_dir, "defi_PID_mmap.dat")
+        pid_shape = meta.get("PID_shape", (meta["R_shape"][0],))
+        if os.path.exists(pid_path):
+            meta["PAIR_IDS"] = np.array(
+                np.memmap(pid_path, dtype="int32", mode="r", shape=pid_shape)
+            )
+        else:
+            meta["PAIR_IDS"] = None
+            if "N_PAIRS" not in meta:
+                print("⚠️  Cache predates pair-id support; rebuild tensors "
+                      "(FORCE_REBUILD_TENSORS=True) to enable pair identity.")
         print(f"Loaded cached tensors: X={X.shape}")
         return X, R, V, meta
     except Exception as _:
         traceback.print_exc()
         return None
+
+
+# ---------------------------------------------------------------------------
+# Segments & embargo
+# ---------------------------------------------------------------------------
+
+def compute_segments(
+    timestamps: pd.DatetimeIndex,
+    freq: str,
+) -> list[tuple[int, int]]:
+    """
+    Split a (sliced) sample-timestamp index into contiguous segments.
+
+    Samples are stored pair-major then chronologically per interval, so the
+    timestamp stream jumps (gap, or a reset to an earlier time on a new pair)
+    at every (pair, interval) boundary. A boundary is any step that is not
+    exactly one ``freq`` increment. Returns half-open ``(lo, hi)`` index ranges
+    into ``timestamps`` — exactly the form ``StatArbEnv(episode_segments=...)``
+    expects.
+    """
+    n = len(timestamps)
+    if n == 0:
+        return []
+    step = pd.Timedelta(_normalize_pandas_freq_alias(freq))
+    ts = pd.DatetimeIndex(timestamps)
+    deltas = ts[1:] - ts[:-1]
+    segments = []
+    start = 0
+    for i in range(1, n):
+        d = deltas[i - 1]
+        # Boundary on any gap, reset, or non-unit step.
+        if not (pd.Timedelta(0) < d <= step):
+            segments.append((start, i))
+            start = i
+    segments.append((start, n))
+    return segments
+
+
+def embargo_mask(
+    timestamps: pd.DatetimeIndex,
+    split_start: str | pd.Timestamp,
+    lookback: int,
+    freq: str,
+) -> np.ndarray:
+    """
+    Boolean keep-mask that purges samples whose lookback window reaches before
+    ``split_start``.
+
+    This enforces the documented lookback-sized gap between splits: a sample is
+    dropped when ``timestamp - lookback*freq`` falls before the split start, so
+    no validation/test observation window overlaps the preceding split. With
+    non-overlapping daily windows this drops nothing, but it keeps the splits
+    clean for overlapping-window configurations.
+    """
+    if len(timestamps) == 0:
+        return np.zeros(0, dtype=bool)
+    ts = pd.DatetimeIndex(timestamps)
+    if ts.tz is None:
+        ts = ts.tz_localize("UTC")
+    elif ts.tz != pytz.UTC:
+        ts = ts.tz_convert("UTC")
+    start = pd.Timestamp(split_start)
+    start = start.tz_localize("UTC") if start.tz is None else start.tz_convert("UTC")
+    step = pd.Timedelta(_normalize_pandas_freq_alias(freq))
+    window_start = ts - step * int(lookback)
+    return np.asarray(window_start >= start)
 
 
 # ---------------------------------------------------------------------------
@@ -557,8 +934,14 @@ def slice_by_mask(
     timestamps: pd.DatetimeIndex,
     mask: np.ndarray,
     time_index: pd.DatetimeIndex | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Slice tensors by a boolean mask on the panel time index."""
+    pair_ids: np.ndarray | None = None,
+) -> tuple:
+    """
+    Slice tensors by a boolean mask on the panel time index.
+
+    Returns ``(X, R, VOL, timestamps)``, or ``(X, R, VOL, timestamps, pair_ids)``
+    when ``pair_ids`` is supplied.
+    """
     ts = timestamps
     if ts.tz is None:
         ts = ts.tz_localize("UTC")
@@ -581,4 +964,6 @@ def slice_by_mask(
     if len(idx) == 0:
         raise ValueError(f"No data in [{start}, {end}]")
     print(f"Slicing: {len(idx)} samples in [{start}, {end}]")
-    return X[idx], R[idx], VOL[idx]
+    if pair_ids is not None:
+        return X[idx], R[idx], VOL[idx], ts[idx], np.asarray(pair_ids)[idx]
+    return X[idx], R[idx], VOL[idx], ts[idx]

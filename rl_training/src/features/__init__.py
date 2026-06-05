@@ -6,8 +6,12 @@ from .tensor_builder import (
     resample_panel,
     build_time_intervals,
     is_timeframe_valid,
+    WindowedX,
+    build_feature_panel_for_interval,
     build_state_tensor_for_interval,
     build_all_tensors,
     load_tensors_from_cache,
     slice_by_mask,
+    compute_segments,
+    embargo_mask,
 )
