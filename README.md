@@ -1,4 +1,4 @@
-# AI Agents in Perpetual Futures Markets
+# RL in Perpetual Futures Markets
 
 Codebase accompanying the master's thesis **"AI Agents in Perpetual Futures Markets."**
 The project studies whether reinforcement learning (RL) agents can operate a
