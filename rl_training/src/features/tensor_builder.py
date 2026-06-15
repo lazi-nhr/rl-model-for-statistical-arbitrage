@@ -340,6 +340,83 @@ def is_timeframe_valid(
     return float(sub.isna().mean()) <= max_nan_frac
 
 
+def compute_active_intervals(
+    df: pd.DataFrame,
+    asset_pairs: list[tuple[str, str]],
+    window: str,
+    step: Optional[str],
+    pair_feature_format: str,
+    beta_feature: str = "beta",
+    min_coverage: float = 0.99,
+    timestamp_col: str | None = "datetime",
+    include_last_partial: bool = False,
+    verbose: bool = True,
+) -> dict:
+    """Per-(pair, interval) validity from the RAW pair-selection feature.
+
+    This restores the dataset's rolling top-K active-pair selection. A
+    ``(pair, interval)`` is kept only when the pair's **raw** ``beta`` (the
+    ``beta_feature`` column) is present for at least ``min_coverage`` of the
+    window — i.e. the pair is genuinely selected/cointegrated then.
+
+    ``df`` MUST be the raw, NON-forward-filled features (one ``ASSET1_ASSET2_beta``
+    column per pair). The usual validity path runs on a forward-filled panel,
+    which marks a pair active forever once it has ever been selected, inflating
+    the episode set from the real ~K-per-day to all pairs every day. Selection is
+    day-aligned in this dataset (a pair is active for a whole calendar day or not
+    at all), so ``min_coverage`` near 1.0 reproduces it exactly.
+
+    Returns ``{pair: [(start, end), ...]}`` like ``get_valid_intervals`` — same
+    interval grid, so it is a drop-in replacement. The active-day set is
+    frequency-independent, so compute it once (at the base frequency) and reuse.
+    """
+    pair_cols = {}
+    for (a1, a2) in asset_pairs:
+        col = pair_feature_format.format(ASSET1=a1, ASSET2=a2, FEATURE=beta_feature)
+        if col in df.columns:
+            pair_cols[(a1, a2)] = col
+
+    if timestamp_col and timestamp_col in df.columns:
+        bdf = df.set_index(timestamp_col)
+    else:
+        bdf = df
+    if not isinstance(bdf.index, pd.DatetimeIndex):
+        raise ValueError("compute_active_intervals needs a DatetimeIndex or timestamp_col.")
+    bdf = bdf[list(pair_cols.values())]
+    if bdf.index.tz is None:
+        bdf = bdf.tz_localize("UTC")
+    elif bdf.index.tz != pytz.UTC:
+        bdf = bdf.tz_convert("UTC")
+    bdf = bdf.sort_index()
+
+    # Intervals on the same grid get_valid_intervals uses (timestamp_col absent
+    # from columns => build_time_intervals falls back to the index).
+    intervals = build_time_intervals(
+        bdf, window, step, timestamp_col="__index__",
+        include_last_partial=include_last_partial,
+    )
+    notna = bdf.notna()
+    idx = bdf.index
+    valid = {p: [] for p in asset_pairs}
+    for s, e in intervals:
+        lo = int(idx.searchsorted(s, side="left"))
+        hi = int(idx.searchsorted(e, side="left"))
+        if hi <= lo:
+            continue
+        cov = notna.iloc[lo:hi].mean(axis=0)   # fraction non-NaN per pair column
+        for p, col in pair_cols.items():
+            if float(cov.get(col, 0.0)) >= min_coverage:
+                valid[p].append((s, e))
+
+    if verbose:
+        tot = sum(len(v) for v in valid.values())
+        active = sum(1 for v in valid.values() if v)
+        print(f"  Active-pair selection: {tot} (pair, interval) episodes across "
+              f"{active}/{len(asset_pairs)} pairs (raw '{beta_feature}', "
+              f"coverage>={min_coverage}).")
+    return valid
+
+
 # ---------------------------------------------------------------------------
 # State tensor construction
 # ---------------------------------------------------------------------------
@@ -396,6 +473,14 @@ class WindowedX:
 
     def _window(self, i):
         s = int(self.win_start[i])
+        # Fail loudly on a bad window index rather than letting NumPy silently
+        # truncate the slice (which would return a mis-shaped (n_features, <lookback)
+        # window and surface much later as an obscure obs-shape error).
+        if s < 0 or s + self.lookback > len(self.F):
+            raise IndexError(
+                f"WindowedX window {i} out of bounds: win_start={s}, "
+                f"lookback={self.lookback}, F rows={len(self.F)}"
+            )
         # (lookback, n_features) -> (n_features, lookback)
         return np.asarray(self.F[s : s + self.lookback]).T.astype(np.float32, copy=False)
 
@@ -891,6 +976,39 @@ def compute_segments(
             start = i
     segments.append((start, n))
     return segments
+
+
+def drop_outlier_segments(
+    R: np.ndarray,
+    segments: list[tuple[int, int]],
+    threshold: float = 0.15,
+) -> tuple[list[tuple[int, int]], int]:
+    """Drop (pair, interval) segments containing a glitch-scale return bar.
+
+    A segment ``(lo, hi)`` is removed when ``|R|`` on either leg exceeds
+    ``threshold`` anywhere in ``R[lo:hi]`` (raw per-bar log return). This blocks
+    data glitches — e.g. a pair-day where one leg swings tens of percent in a
+    single bar — from ever being trained on or backtested, since a single such
+    bar corrupts the whole episode's equity curve.
+
+    Returns ``(kept_segments, n_dropped)``. ``threshold <= 0`` keeps everything.
+    """
+    if threshold is None or threshold <= 0 or not segments:
+        return list(segments), 0
+    R = np.asarray(R, dtype=float)
+    absR = np.abs(R)
+    kept, dropped = [], 0
+    for lo, hi in segments:
+        lo, hi = int(lo), int(hi)
+        if hi <= lo:
+            continue
+        window = absR[lo:hi]
+        # nan-safe: a NaN is not a glitch bar by itself (the env zeroes it).
+        if np.nanmax(window) > threshold if window.size else False:
+            dropped += 1
+            continue
+        kept.append((lo, hi))
+    return kept, dropped
 
 
 def embargo_mask(

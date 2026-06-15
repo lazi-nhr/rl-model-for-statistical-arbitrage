@@ -87,6 +87,7 @@ def compute_metrics(
     sampling: str,
     turnover_series: Optional[pd.Series] = None,
     actions: Optional[pd.Series] = None,
+    rewards: Optional[pd.Series] = None,
     flat_threshold: float = 0.05,
 ) -> dict:
     """Compute portfolio performance + (optional) action-distribution metrics.
@@ -152,6 +153,21 @@ def compute_metrics(
         for k in ("ActionMean", "ActionStd", "ActionMedian", "ActionAbsMean",
                   "PctLong", "PctShort", "PctFlat"):
             out[k] = np.nan
+
+    # ----- Reward metrics (the per-step training objective on the test set) -----
+    rw = np.asarray(rewards, dtype=float).ravel() if rewards is not None else np.array([])
+    rw = rw[np.isfinite(rw)]
+    if rw.size:
+        out.update({
+            "RewardMean": float(np.mean(rw)),                       # avg per-step reward
+            "RewardStd": float(np.std(rw)),
+            "RewardSum": float(np.sum(rw)),                         # total accumulated reward
+            "RewardMedian": float(np.median(rw)),
+            "RewardPerStepSharpe": float(np.mean(rw) / (np.std(rw) + 1e-12)),
+        })
+    else:
+        for k in ("RewardMean", "RewardStd", "RewardSum", "RewardMedian", "RewardPerStepSharpe"):
+            out[k] = np.nan
     return out
 
 
@@ -189,8 +205,15 @@ def load_obs_normalizer(model_path: str):
     cands = sorted(glob.glob(os.path.join(search_dir, "*_vecnorm.pkl")))
     if not cands:
         return None
+    # Prefer the vecnorm whose stem matches the model file (e.g.
+    # best_model.zip -> best_model_vecnorm.pkl) so a best
+    # checkpoint loads ITS normalization rather than the end-of-training stats.
+    # Falls back to the first available for older models without a matched file.
+    stem = os.path.splitext(os.path.basename(model_path))[0]
+    preferred = os.path.join(search_dir, f"{stem}_vecnorm.pkl")
+    pick = preferred if os.path.exists(preferred) else cands[0]
     try:
-        with open(cands[0], "rb") as f:
+        with open(pick, "rb") as f:
             vec_normalize = pickle.load(f)
         return (
             vec_normalize.obs_rms,
@@ -223,17 +246,21 @@ def backtest_env(
     model=None,
     include_leverage: bool = False,
     include_returns: bool = False,
+    include_reward: bool = False,
     reset_options: dict | None = None,
 ):
     """
     Run a full episode through ``env`` using ``model`` (or cash if None).
 
-    Returns (equity_curve, turnover, [leverage, actions, returns]).
+    Returns ``(equity_curve, turnover)`` by default; ``include_leverage`` adds
+    ``(leverage, actions)``; ``include_returns`` appends the per-step portfolio
+    log-return; ``include_reward`` instead appends the per-step env reward (the
+    training objective), as ``(equity, turnover, leverage, actions, reward)``.
     """
     unwrapped = env.unwrapped if hasattr(env, "unwrapped") else env
     obs, _ = env.reset(options=reset_options) if reset_options else env.reset()
 
-    pv, turns, levs, actions, rets = [], [], [], [], []
+    pv, turns, levs, actions, rets, rewards = [], [], [], [], [], []
 
     total_steps = len(unwrapped.R) - 1
 
@@ -243,12 +270,13 @@ def backtest_env(
         else:
             action, _ = model.predict(obs, deterministic=True)
 
-        obs, _, done, _, info = env.step(action)
+        obs, reward, done, _, info = env.step(action)
         pv.append(info["portfolio_value"])
         turns.append(info["turnover"])
         levs.append(info.get("total_leverage", 0.0))
         actions.append(info.get("action_taken", action.flat[0] if isinstance(action, np.ndarray) else action))
         rets.append(info.get("portfolio_log_ret", 0.0))
+        rewards.append(float(info.get("reward", reward)))
 
         if done:
             break
@@ -259,7 +287,10 @@ def backtest_env(
     lev = pd.Series(levs, index=idx)
     act = pd.Series(actions, index=idx)
     ret = pd.Series(rets, index=idx)
+    rew = pd.Series(rewards, index=idx)
 
+    if include_reward:
+        return ec, to, lev, act, rew
     if include_returns:
         return ec, to, lev, act, ret
     if include_leverage:
@@ -331,9 +362,10 @@ def backtest_segments(
 
     Returns
     -------
-    (equity_curve, turnover, leverage, actions, step_timestamps)
+    (equity_curve, turnover, leverage, actions, rewards, step_timestamps)
+        ``rewards`` is the stitched per-step env reward (the training objective).
     """
-    eq_factors, turns, levs, acts, step_ts = [], [], [], [], []
+    eq_factors, turns, levs, acts, rews, step_ts = [], [], [], [], [], []
 
     # Backtesting is sequential per bar (each obs carries the prior step's
     # position), so a large test set (e.g. 1m: many bars across all pair/day
@@ -348,8 +380,8 @@ def backtest_segments(
 
     for seg_i, (lo, hi) in enumerate(seg_list):
         env = env_factory(lo, hi)
-        ec, to, lev, act = backtest_env(
-            env, model=model, include_leverage=True,
+        ec, to, lev, act, rew = backtest_env(
+            env, model=model, include_reward=True,
             reset_options={"full_segment": True},
         )
         try:
@@ -378,24 +410,26 @@ def backtest_segments(
         turns.append(to.values)
         levs.append(lev.values)
         acts.append(act.values)
+        rews.append(rew.values)
         if timestamps is not None:
             ts_seg = pd.DatetimeIndex(timestamps)[lo:hi]
             step_ts.append(np.asarray(ts_seg[1 : 1 + len(vals)]))
 
     if not eq_factors:
         empty = pd.Series(dtype=float)
-        return empty, empty, empty, empty, pd.DatetimeIndex([])
+        return empty, empty, empty, empty, empty, pd.DatetimeIndex([])
 
     equity = pd.Series(np.cumprod(np.concatenate(eq_factors)))
     turnover = pd.Series(np.concatenate(turns))
     leverage = pd.Series(np.concatenate(levs))
     actions = pd.Series(np.concatenate(acts))
+    rewards = pd.Series(np.concatenate(rews))
     ts_out = (
         pd.DatetimeIndex(np.concatenate(step_ts))
         if (timestamps is not None and step_ts)
         else pd.DatetimeIndex([])
     )
-    return equity, turnover, leverage, actions, ts_out
+    return equity, turnover, leverage, actions, rewards, ts_out
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +554,58 @@ def _algorithm_palette(all_results: list[dict]) -> list:
     return colors
 
 
+def _short_labels(all_results: list[dict]) -> list[str]:
+    """Compact, metric-free legend labels showing only the dimensions that VARY
+    across the plotted curves — constants are implied by the node title/folder,
+    so e.g. a node where only freq/fee differ labels curves "30m · 5bps".
+
+    Dims: algorithm, reward, beta, freq, fee, ts. Baseline rows keep their own
+    descriptive ``model_name`` (e.g. "Cash (30m)"). If nothing varies among the
+    model curves (a single model), a compact algo/reward/freq/fee label is used.
+    """
+    def _is_model(r):
+        return bool(r.get("reward_type")) and str(r.get("algorithm", "")).upper() != "BASELINE"
+
+    def _fmt(key, v):
+        if v is None:
+            return ""
+        if key == "fee":
+            return f"{float(v):g}bps"
+        if key == "ts":
+            s = str(v)[2:] if str(v).startswith("ts") else str(v)
+            if s in ("_full", "full", ""):
+                return "full"
+            try:
+                n = int(s)
+                return f"{n // 1000}k" if n >= 1000 else str(n)
+            except ValueError:
+                return s
+        return str(v)
+
+    dims = [
+        ("algorithm", lambda r: r.get("algorithm")),
+        ("reward",    lambda r: r.get("reward_type")),
+        ("beta",      lambda r: r.get("beta_name")),
+        ("freq",      lambda r: r.get("frequency")),
+        ("fee",       lambda r: r.get("fee_bps")),
+        ("ts",        lambda r: r.get("ts_label")),
+    ]
+    models = [r for r in all_results if _is_model(r)]
+    varying = [(k, g) for k, g in dims
+               if len({g(r) for r in models if g(r) is not None}) > 1]
+    fixed = [d for d in dims if d[0] in ("algorithm", "reward", "freq", "fee")]
+
+    labels = []
+    for r in all_results:
+        if not _is_model(r):
+            labels.append(str(r.get("model_name", "baseline")))
+            continue
+        parts = [_fmt(k, g(r)) for k, g in (varying or fixed)]
+        lbl = " · ".join(p for p in parts if p)
+        labels.append(lbl or str(r.get("model_name", "model")))
+    return labels
+
+
 def plot_comparison(
     all_results: list[dict],
     baseline_result: dict | None = None,
@@ -588,6 +674,9 @@ def plot_comparison(
     else:
         palette = [r.get("color") for r in all_results]
 
+    # Compact, metric-free legend labels (only the dims that vary across curves).
+    labels = _short_labels(all_results)
+
     # --- equity ---
     fig1, ax = plt.subplots(figsize=(16, 6))
     eq_curves = [r["equity_curve"] for r in all_results]
@@ -595,7 +684,7 @@ def plot_comparison(
         eq_curves.append(baseline_result["equity_curve"])
     for i, r in enumerate(all_results):
         d = _xv(len(r["equity_curve"]), r)
-        ax.plot(d, r["equity_curve"].values, label=r["model_name"], color=palette[i], ls=r.get("linestyle", "-"), lw=2)
+        ax.plot(d, r["equity_curve"].values, label=labels[i], color=palette[i], ls=r.get("linestyle", "-"), lw=2)
     if baseline_result:
         d = _xv(len(baseline_result["equity_curve"]), baseline_result)
         ax.plot(d, baseline_result["equity_curve"].values, label=baseline_result["model_name"], color="gray", ls="--", lw=2)
@@ -643,7 +732,7 @@ def plot_comparison(
         ec = r["equity_curve"]
         dd = (ec / ec.cummax() - 1) * 100
         d = _xv(len(dd), r)
-        ax.plot(d, dd.values, label=r["model_name"], color=palette[i], lw=2)
+        ax.plot(d, dd.values, label=labels[i], color=palette[i], lw=2)
     if baseline_result:
         ec = baseline_result["equity_curve"]
         dd = (ec / ec.cummax() - 1) * 100
@@ -671,7 +760,7 @@ def plot_comparison(
             continue
         rm = act.rolling(window=roll_win, min_periods=1).mean()
         d = _xv(len(rm), r)
-        ax.plot(d, rm.values, label=r["model_name"], color=palette[i], lw=2)
+        ax.plot(d, rm.values, label=labels[i], color=palette[i], lw=2)
     ax.axhline(0, color="black", lw=1.5, alpha=0.5, label="Neutral")
     ax.set_ylim(-1.1, 1.1)
     ax.set_title("Trading Actions (1-day rolling mean)", fontsize=14, fontweight="bold")

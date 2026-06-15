@@ -100,12 +100,12 @@ def _backtest_one(task: dict) -> dict:
         return maybe_normalize_env(pe, mp)
 
     model = _load_model(algo, mp)
-    ec, to, lev, act, step_ts = backtest_segments(
+    ec, to, lev, act, rew, step_ts = backtest_segments(
         factory, task["segments"], model=model, timestamps=ts,
         progress_label=None,        # no stdout from workers; stream to the panel instead
         progress_cb=_progress,
     )
-    metrics = compute_metrics(ec, freq, to, actions=act)
+    metrics = compute_metrics(ec, freq, to, actions=act, rewards=rew)
     plot_ts = step_ts if len(step_ts) else (ts if ts is not None else pd.DatetimeIndex([]))
     return {
         "model_name": task["model_name"],
@@ -114,6 +114,7 @@ def _backtest_one(task: dict) -> dict:
         "fee_bps": task["fee"],
         "reward_type": task["reward_type"],
         "beta_name": task["beta_name"],
+        "ts_label": task.get("ts_label", "ts_full"),
         "lookback": lb,
         "equity_curve": ec,
         "actions": act,
@@ -224,7 +225,7 @@ def backtest_grid_parallel(
         status_q = manager.Queue()
         for t in tasks:
             t["status_q"] = status_q
-        view = _GridProgressView(view_tasks, n_par, enabled=verbose)
+        view = _GridProgressView(view_tasks, n_par, enabled=verbose, mode="eval")
         view.start()
         ctx = mp.get_context("spawn")
         try:
@@ -245,11 +246,16 @@ def backtest_grid_parallel(
                             res = fut.result()
                             results.append(res)
                             view.on_done(t["idx"], ok=True)
-                            # Surface the TEST Sharpe in the panel (its built-in
-                            # reader looks for a training jsonl that eval lacks).
+                            # Surface the TEST metrics in the panel (eval mode
+                            # reads these off the row rather than a training log).
                             row = view.by_idx.get(t["idx"])
                             if row is not None:
                                 row["sharpe"] = res.get("Sharpe")
+                                row["metrics"] = {
+                                    "FinalValue": res.get("FinalValue"),
+                                    "MaxDrawdown": res.get("MaxDrawdown"),
+                                    "CAGR": res.get("CAGR"),
+                                }
                         except Exception as e:
                             view.on_done(t["idx"], ok=False, error=str(e))
                     view.render()

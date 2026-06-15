@@ -341,7 +341,11 @@ def _safe_replay_buffer_size(requested, timesteps, obs_dim, mem_fraction=0.4, me
     Falls back to the timesteps-only cap if no budget can be determined.
     """
     size = min(int(requested), int(timesteps))
-    bytes_per = 2 * int(obs_dim) * 4 + 64   # obs + next_obs (float32) + overhead
+    # SB3 stores, per transition: obs + next_obs (obs_dim float32 each) plus the
+    # action, reward, done and timeout fields. Count a small allowance for those
+    # scalar fields (+ array overhead) so the estimate is slightly conservative
+    # rather than an under-count that could let concurrent buffers over-commit RAM.
+    bytes_per = 2 * int(obs_dim) * 4 + 4 * 4 + 64   # obs + next_obs + (action,reward,done,timeout) + overhead
     try:
         if mem_bytes is not None:
             budget = int(mem_bytes)
@@ -484,9 +488,17 @@ def create_model(
     pi_arch = cfg_rl.get("net_arch_pi", [64, 64])
     vf_arch = cfg_rl.get("net_arch_vf", [64, 64])
     
+    # Per-algorithm starting LR: off-policy SAC/DQN are far more sensitive to a
+    # high LR than on-policy PPO (a large step on a bootstrapped Q-target is a
+    # common cause of value-function divergence), so they default to a lower
+    # rate via learning_rate_by_algo. Falls back to the shared "learning_rate".
+    lr_start = float(
+        (cfg_rl.get("learning_rate_by_algo") or {}).get(
+            algorithm, cfg_rl.get("learning_rate", 3e-4))
+    )
     learning_rate = LinearSchedule(
-        start=cfg_rl.get("learning_rate", 3e-4),
-        end=1e-5,
+        start=lr_start,
+        end=min(1e-5, lr_start),
         end_fraction=1.0,
     )
     gamma = cfg_rl.get("gamma", 0.995)
@@ -627,6 +639,7 @@ def train_single(
     train_segments: list | None = None,
     val_segments: list | None = None,
     progress_cb=None,
+    finalize_cb=None,
 ) -> str:
     """
     Train a single PPO model and return the save path of the best model.
@@ -718,6 +731,7 @@ def train_single(
         early_stopping=eval_cfg.get("early_stopping", True),
         patience=patience,
         min_delta=eval_cfg.get("early_stopping_min_delta", 0.0),
+        selection_metric=eval_cfg.get("val_selection_metric", "sharpe"),
     )
 
     action_cb = ActionStatsCallback(
@@ -726,14 +740,21 @@ def train_single(
         n_eval_episodes=1,
     )
 
-    collapse_cb = PolicyCollapseCallback(
-        eval_env=vec_val,
-        check_freq=eval_every,
-        action_std_threshold=eval_cfg.get("action_std_threshold", 0.01),
-        action_extreme_threshold=eval_cfg.get("action_extreme_threshold", 0.99),
-    )
+    callbacks = [sharpe_cb, action_cb]
 
-    callbacks = [sharpe_cb, action_cb, collapse_cb]
+    # Optionally stop training when the policy collapses to a degenerate action
+    # (std≈0 or saturated to ±1). Off by default: we'd rather let every model
+    # train the full step budget and judge it on final/validation metrics than
+    # cut runs short — ActionStatsCallback still LOGS collapse warnings either
+    # way. Set EVAL["stop_on_collapse"]=True to re-enable the early halt.
+    if eval_cfg.get("stop_on_collapse", False):
+        collapse_cb = PolicyCollapseCallback(
+            eval_env=vec_val,
+            check_freq=eval_every,
+            action_std_threshold=eval_cfg.get("action_std_threshold", 0.01),
+            action_extreme_threshold=eval_cfg.get("action_extreme_threshold", 0.99),
+        )
+        callbacks.append(collapse_cb)
 
     # Anneal PPO entropy coefficient start -> final over training (PPO only;
     # SAC uses auto entropy tuning, DQN has none). No-op when final == start.
@@ -788,6 +809,15 @@ def train_single(
     finally:
         gc.collect()
 
+    # Env steps are done; signal the orchestrator we're now in the post-training
+    # tail (save + final validation eval) so its status panel can show a distinct
+    # "finalizing" state instead of a stuck-looking "running 100%".
+    if finalize_cb is not None:
+        try:
+            finalize_cb()
+        except Exception:
+            pass
+
     # Save final model
     final_path = os.path.join(models_dir, f"{label}_final.zip")
     model.save(final_path)
@@ -802,11 +832,7 @@ def train_single(
     # not otherwise recoverable from the saved policy). beta_variant_names maps
     # the beta_adjusted bool -> a folder-friendly name (e.g. True->"beta").
     beta_adjusted = bool(cfg_env.get("beta_adjusted_portfolio", False))
-    beta_names = (cfg.get("EVAL", {}) or {}).get(
-        "beta_variant_names", {True: "beta", False: "standard"})
-    beta_name = beta_names.get(beta_adjusted,
-                               beta_names.get(str(beta_adjusted),
-                                              "beta" if beta_adjusted else "standard"))
+    beta_name = _beta_name(cfg)
     model_card = {
         "algorithm": algorithm,
         "frequency": frequency,
@@ -815,6 +841,7 @@ def train_single(
         "beta_adjusted": beta_adjusted,
         "beta_name": beta_name,
         "lookback": lookback,
+        "timesteps": int(cfg_rl.get("timesteps", 0)) or None,
         "tag": label,
     }
     try:
@@ -823,10 +850,36 @@ def train_single(
     except OSError:
         pass
 
-    best_path = os.path.join(models_dir, "best_sharpe_model.zip")
+    # Persist a compact run summary so the live grid view (and any post-hoc
+    # inspection) can show how far training actually got — full run vs early
+    # stop vs interrupt — plus the best-eval stats. Best-effort; never fatal.
+    try:
+        trained = int(getattr(model, "num_timesteps", timesteps) or timesteps)
+        bsh = float(getattr(sharpe_cb, "best_sharpe", float("-inf")))
+        interrupted = (not getattr(sharpe_cb, "stopped_early", False)
+                       and trained < int(0.99 * timesteps))
+        run_summary = {
+            "total_timesteps": int(timesteps),
+            "trained_timesteps": trained,
+            "completed_frac": (trained / timesteps) if timesteps else 1.0,
+            "stopped_early": bool(getattr(sharpe_cb, "stopped_early", False)),
+            "interrupted": bool(interrupted),
+            "best_sharpe": bsh if bsh > -1e30 else None,
+            "best_step": int(getattr(sharpe_cb, "best_step", 0) or 0),
+            "best_final_value": getattr(sharpe_cb, "best_final_value", None),
+            "n_evals": len(getattr(sharpe_cb, "eval_history", []) or []),
+        }
+        with open(os.path.join(models_dir, "run_summary.json"), "w") as _f:
+            json.dump(run_summary, _f, indent=2)
+    except Exception:
+        pass
+
+    best_path = os.path.join(models_dir, "best_model.zip")
     if os.path.exists(best_path):
         if verbose:
-            print(f"Best Sharpe model: {best_path}  (Sharpe={sharpe_cb.best_sharpe:.4f})")
+            sel = (cfg.get("EVAL", {}) or {}).get("val_selection_metric", "sharpe")
+            score = getattr(sharpe_cb, "best_score", getattr(sharpe_cb, "best_sharpe", float("nan")))
+            print(f"Best model ({sel}): {best_path}  ({sel}={score:.4f})")
     if verbose:
         print(f"Final model: {final_path}")
 
@@ -994,8 +1047,20 @@ def _shared_nbytes(shared_entry) -> int:
     return total
 
 
+def _beta_name(cfg: dict) -> str:
+    """Folder-friendly beta-variant name ("standard"/"beta") from the config.
+
+    Mirrors the model-card logic so the on-disk model tree matches the reports
+    plot tree (`<beta>/<reward>/<algo>/<freq>/...`).
+    """
+    ba = bool((cfg.get("ENV", {}) or {}).get("beta_adjusted_portfolio", False))
+    names = (cfg.get("EVAL", {}) or {}).get("beta_variant_names", {True: "beta", False: "standard"})
+    return names.get(ba, names.get(str(ba), "beta" if ba else "standard"))
+
+
 def _resolve_max_parallel(spec, n_tasks: int, reserve_bytes: int = 0,
-                          gb_per_run: float = 2.0) -> int:
+                          gb_per_run: float = 2.0,
+                          ram_protection_guard: bool = False) -> int:
     """Number of training runs to execute concurrently.
 
     ``"auto"`` uses ~half the cores, bounded by free RAM. ``reserve_bytes`` is
@@ -1004,11 +1069,19 @@ def _resolve_max_parallel(spec, n_tasks: int, reserve_bytes: int = 0,
     into swap. ``gb_per_run`` is the per-worker non-reclaimable footprint
     (interpreter + torch + model + replay-buffer share). Never exceeds the task
     count.
+
+    ``ram_protection_guard`` pins concurrency STRICTLY to half the cores: it
+    bypasses both an explicit ``spec`` and the free-RAM reduction below, giving
+    deterministic, conservative scheduling (and avoiding the case where ``"auto"``
+    collapses to 1 under transient memory pressure). Still bounded by ``n_tasks``.
     """
+    cpu = os.cpu_count() or 4
+    half = max(1, cpu // 2)
+    if ram_protection_guard:
+        return max(1, min(half, n_tasks))
     if isinstance(spec, int) and spec > 0:
         return max(1, min(spec, n_tasks))
-    cpu = os.cpu_count() or 4
-    k = max(1, cpu // 2)
+    k = half
     try:
         import psutil
         avail = psutil.virtual_memory().available
@@ -1061,15 +1134,20 @@ class _GridProgressView:
     (b) future completions.
     """
 
-    _SYM = {"pending": "⏳", "running": "▶", "done": "✓", "failed": "✗"}
+    _SYM = {"pending": "⏳", "running": "▶", "finalizing": "⚙",
+            "done": "✓", "failed": "✗"}
 
-    def __init__(self, tasks, max_parallel, enabled=True):
+    def __init__(self, tasks, max_parallel, enabled=True, mode="train"):
         self.enabled = bool(enabled)
         self.max_parallel = int(max_parallel)
+        # "train" reads run_summary.json to report early-stop vs full-run; "eval"
+        # shows test-set metrics (return / max drawdown) set by the orchestrator.
+        self.mode = mode
         self.rows = [
             {"idx": t["idx"], "algo": t["algo"], "freq": t["freq"], "fee": t["fee"],
              "dir": t["models_dir"], "status": "pending", "step": 0, "total": 0,
-             "t0": None, "t1": None, "sharpe": None, "err": None}
+             "t0": None, "tf": None, "t1": None, "sharpe": None, "err": None,
+             "summary": None, "metrics": None}
             for t in tasks
         ]
         self.by_idx = {r["idx"]: r for r in self.rows}
@@ -1117,6 +1195,13 @@ class _GridProgressView:
             r["step"] = int(ev.get("step") or r["step"])
             if ev.get("total"):
                 r["total"] = int(ev["total"])
+        elif kind == "finalizing":
+            # Env steps are done; the worker is now saving the model + running
+            # its final validation eval before the future resolves to "done".
+            r["status"] = "finalizing"
+            r["t0"] = r["t0"] or time.monotonic()
+            r["tf"] = time.monotonic()
+            r["step"] = r["total"] or r["step"]
 
     def on_done(self, idx, ok, error=None):
         r = self.by_idx.get(idx)
@@ -1127,7 +1212,13 @@ class _GridProgressView:
         if ok:
             r["status"] = "done"
             r["step"] = r["total"] or r["step"]
-            r["sharpe"] = self._read_best_sharpe(r["dir"])
+            if self.mode == "train":
+                summ = self._read_run_summary(r["dir"])
+                r["summary"] = summ
+                r["sharpe"] = (summ or {}).get("best_sharpe")
+                if r["sharpe"] is None:
+                    r["sharpe"] = self._read_best_sharpe(r["dir"])
+            # eval mode: the orchestrator fills in sharpe + test metrics after this
         else:
             r["status"] = "failed"
             r["err"] = (error or "error")[:48]
@@ -1174,7 +1265,7 @@ class _GridProgressView:
         import json
         try:
             best = None
-            with open(os.path.join(d, "sharpe_eval.jsonl")) as f:
+            with open(os.path.join(d, "val_eval.jsonl")) as f:
                 for ln in f:
                     ln = ln.strip()
                     if not ln:
@@ -1186,8 +1277,22 @@ class _GridProgressView:
         except Exception:
             return None
 
+    @staticmethod
+    def _read_run_summary(d):
+        import os
+        import json
+        try:
+            with open(os.path.join(d, "run_summary.json")) as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _pct(x):
+        return f"{(float(x) - 1.0) * 100:+.1f}%"
+
     def _counts(self):
-        c = {"pending": 0, "running": 0, "done": 0, "failed": 0}
+        c = {"pending": 0, "running": 0, "finalizing": 0, "done": 0, "failed": 0}
         for r in self.rows:
             c[r["status"]] += 1
         return c
@@ -1201,15 +1306,64 @@ class _GridProgressView:
             el = self._fmt(now - r["t0"]) if r["t0"] else "0:00"
             detail = (f"[{self._bar(st, tot, 12)}] "
                       f"{self._k(st)}/{self._k(tot)} {int(100 * min(1.0, st / tot)):>3}%  {el}")
+        elif r["status"] == "finalizing":
+            tot = max(1, r["total"])
+            # Freeze the elapsed clock at the moment training steps finished
+            # (t0 -> tf); the finalizing tail itself doesn't keep ticking.
+            el = self._fmt((r["tf"] or now) - r["t0"]) if r["t0"] else "0:00"
+            detail = (f"[{self._bar(tot, tot, 12)}] "
+                      f"{self._k(tot)}/{self._k(tot)} 100%  {el}  "
+                      f"saving + final evaluation")
         elif r["status"] == "done":
             dur = self._fmt((r["t1"] or now) - r["t0"]) if r["t0"] else "—"
-            sh = f"   Sharpe {r['sharpe']:+.2f}" if r["sharpe"] is not None else ""
-            detail = f"{dur}{sh}"
+            body = self._done_eval(r) if self.mode == "eval" else self._done_train(r)
+            detail = f"{dur:>6}   {body}"
         elif r["status"] == "failed":
             detail = r["err"] or "error"
         else:
             detail = ""
         return head + " " + detail
+
+    def _done_train(self, r):
+        """Done-line body for a training run: best Sharpe, the return its best
+        checkpoint achieved on validation, and how far training actually ran
+        (full run vs early stop vs interrupt, with the best-checkpoint step)."""
+        sh = r["sharpe"]
+        parts = [f"Sharpe {sh:+6.2f}" if sh is not None else f"{'Sharpe   n/a':<13}"]
+        s = r.get("summary") or {}
+        fv = s.get("best_final_value")
+        parts.append(f"ret {self._pct(fv):>7}" if fv is not None else f"{'ret    n/a':<11}")
+
+        total = int(s.get("total_timesteps") or r.get("total") or 0)
+        trained = int(s.get("trained_timesteps") or 0)
+        if total > 0 and trained > 0:
+            pct = int(round(100 * min(1.0, trained / total)))
+            if s.get("stopped_early"):
+                tag = "early-stop"
+            elif s.get("interrupted"):
+                tag = "interrupted"
+            else:
+                tag = "full-run"
+            prog = f"{self._k(trained)}/{self._k(total)} ({pct:>3}%) {tag}"
+            best_step = s.get("best_step")
+            if best_step:
+                prog += f" · best @ {self._k(best_step)}"
+            parts.append(prog)
+        return "   ".join(parts)
+
+    def _done_eval(self, r):
+        """Done-line body for a backtest: test Sharpe, total return, max drawdown.
+        Metrics are populated on the row by the eval orchestrator after on_done."""
+        sh = r["sharpe"]
+        parts = [f"Sharpe {sh:+6.2f}" if sh is not None else f"{'Sharpe   n/a':<13}"]
+        m = r.get("metrics") or {}
+        fv = m.get("FinalValue")
+        if fv is not None:
+            parts.append(f"ret {self._pct(fv):>7}")
+        dd = m.get("MaxDrawdown")
+        if dd is not None:
+            parts.append(f"maxDD {float(dd) * 100:+5.1f}%")
+        return "   ".join(parts)
 
     def _text(self):
         import time
@@ -1221,6 +1375,7 @@ class _GridProgressView:
         lines = [
             (f"Training grid · {total} models    "
              f"✓ {c['done']} done    ▶ {c['running']} running    "
+             f"⚙ {c['finalizing']} finalizing    "
              f"⏳ {c['pending']} pending    ✗ {c['failed']} failed"),
             (f"[{self._bar(finished, total, 36)}] {finished}/{total}  "
              f"{int(100 * finished / max(1, total))}%    "
@@ -1261,6 +1416,14 @@ def _grid_worker(task: dict):
     cfg["RL"]["algorithm"] = task["algo"]
     cfg["RL"]["n_envs"] = 1                                    # grid is the parallelism
     cfg["RL"]["buffer_mem_bytes"] = task["buffer_mem_bytes"]   # absolute, set once by parent
+    # Reward function for this run (grid dimension). Recorded in the model_card by
+    # train_single, so eval can read it back.
+    if task.get("reward"):
+        cfg["ENV"]["reward"]["type"] = task["reward"]
+    # Training-length sweep: override the absolute step budget for this run when
+    # the grid supplied one (None => keep the config's timesteps/epochs budget).
+    if task.get("timesteps") is not None:
+        cfg["RL"]["timesteps"] = int(task["timesteps"])
 
     # Report start + timestep progress to the orchestrator's live status view.
     # Best-effort: a broken/closed queue must never derail training.
@@ -1280,6 +1443,9 @@ def _grid_worker(task: dict):
     def _progress(step, total):
         _emit({"idx": idx, "event": "progress", "step": int(step), "total": int(total)})
 
+    def _finalize():
+        _emit({"idx": idx, "event": "finalizing"})
+
     path = train_single(
         _open("X_tr"), _open("R_tr"), _open("V_tr"),
         _open("X_va"), _open("R_va"), _open("V_va"),
@@ -1290,8 +1456,9 @@ def _grid_worker(task: dict):
         n_pairs_total=task["n_pairs_total"],
         train_segments=task["train_segments"], val_segments=task["val_segments"],
         progress_cb=_progress,
+        finalize_cb=_finalize,
     )
-    return task["algo"], task["freq"], task["fee"], path
+    return task["algo"], task["freq"], task["reward"], task["fee"], path
 
 
 def train_grid_parallel(
@@ -1308,6 +1475,9 @@ def train_grid_parallel(
     models_dir: str = "./models",
     max_parallel="auto",
     verbose: bool = True,
+    reward_functions: list[str] | None = None,
+    ram_protection_guard: bool = False,
+    timesteps_grid: list[int] | None = None,
 ) -> dict:
     """
     Train the full (algorithm × frequency × fee) grid as parallel processes.
@@ -1352,6 +1522,17 @@ def train_grid_parallel(
                 d,
             )
 
+        # Reward functions are a grid dimension (like algorithm/freq/fee). Default
+        # to the single configured reward when no explicit list is given.
+        if not reward_functions:
+            reward_functions = [cfg["ENV"]["reward"].get("type", "sharpe")]
+        # Training length is an optional grid dimension. None => one run per cell
+        # using the config's timesteps/epochs resolution (no _ts suffix); a list
+        # (e.g. [30000, 75000, 150000]) trains each length as a separate model.
+        ts_grid = list(timesteps_grid) if timesteps_grid else [None]
+        # Beta variant is global per run (single config bool) -> top tree level.
+        beta_name = _beta_name(cfg)
+
         # 2. Build the task list.
         tasks = []
         for algo in algorithms:
@@ -1360,19 +1541,30 @@ def train_grid_parallel(
                     continue
                 lb = int(lookback_by_freq.get(freq, cfg["ENV"]["lookback_window"]))
                 paths, shapes, dtypes, share_meta = shared[freq]
-                for fee in fee_structures:
-                    tag = f"freq{freq}_fee{fee}bps"
-                    tasks.append({
-                        "idx": len(tasks),  # stable id for the live status view
-                        "algo": algo, "freq": freq, "fee": fee,
-                        "paths": paths, "shapes": shapes, "dtypes": dtypes,
-                        "meta": share_meta,
-                        "tickers": tickers, "lookback": lb, "cfg": cfg,
-                        "models_dir": os.path.join(models_dir, f"algo_{algo}", f"freq_{freq}", tag),
-                        "tag": tag, "n_pairs_total": n_pairs_total,
-                        "train_segments": segments_by_freq[freq]["train"],
-                        "val_segments": segments_by_freq[freq]["val"],
-                    })
+                for reward in reward_functions:
+                    for fee in fee_structures:
+                        for ts in ts_grid:
+                            # Mirror the reports plot tree:
+                            #   models/<beta>/<reward>/<algo>/<freq>/fee<fee>bps[_ts<N>]/
+                            # ts is the optional training-length sweep leaf (None =>
+                            # use the config's timesteps/epochs resolution, no suffix).
+                            # Including <beta> means standard and beta-adjusted runs
+                            # don't overwrite each other.
+                            tag = f"fee{fee}bps" if ts is None else f"fee{fee}bps_ts{int(ts)}"
+                            leaf = os.path.join(
+                                models_dir, beta_name, reward, algo, freq, tag)
+                            tasks.append({
+                                "idx": len(tasks),  # stable id for the live status view
+                                "algo": algo, "freq": freq, "fee": fee, "reward": reward,
+                                "timesteps": ts,    # None => config resolution
+                                "paths": paths, "shapes": shapes, "dtypes": dtypes,
+                                "meta": share_meta,
+                                "tickers": tickers, "lookback": lb, "cfg": cfg,
+                                "models_dir": leaf,
+                                "tag": tag, "n_pairs_total": n_pairs_total,
+                                "train_segments": segments_by_freq[freq]["train"],
+                                "val_segments": segments_by_freq[freq]["val"],
+                            })
 
         if not tasks:
             print("⚠️  No tasks to run (no data for any requested frequency).")
@@ -1403,6 +1595,7 @@ def train_grid_parallel(
             max_parallel, len(tasks),
             reserve_bytes=max_freq_bytes + buffer_budget_total,
             gb_per_run=1.2,
+            ram_protection_guard=ram_protection_guard,
         )
         threads_per_worker = max(1, (os.cpu_count() or 4) // max_parallel)
         buffer_mem_bytes = max(64 * 1024**2, buffer_budget_total // max_parallel)
@@ -1456,8 +1649,11 @@ def train_grid_parallel(
                     for fut in finished:
                         t = futures[fut]
                         try:
-                            algo, freq, fee, path = fut.result()
-                            results.setdefault(algo, {}).setdefault(freq, {})[fee] = path
+                            algo, freq, reward, fee, path = fut.result()
+                            # Inner key encodes reward+fee for the in-session summary;
+                            # eval discovers models by walking the tree + model cards.
+                            results.setdefault(algo, {}).setdefault(freq, {})[
+                                f"{reward}_fee{fee}bps"] = path
                             view.on_done(t["idx"], ok=True)
                         except Exception as e:
                             view.on_done(t["idx"], ok=False, error=str(e))

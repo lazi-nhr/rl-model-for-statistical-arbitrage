@@ -55,6 +55,43 @@ def _compute_sharpe(equity: list[float], ann_factor: float) -> float:
     return mu / (sigma + 1e-12)
 
 
+def _compute_cagr(equity: list[float], ann_factor: float) -> float:
+    """Annualized compound return (CAGR) from an equity list.
+
+    Computed in log space and clipped before exponentiating: a fixed-length
+    validation episode is short (e.g. ~1 week), so annualizing its growth raises
+    a small per-episode gain to a huge power and can overflow. Clipping the
+    annualized log-growth to ±50 keeps the ranking intact while staying finite.
+    """
+    if len(equity) < 3:
+        return 0.0
+    v0, vN = float(equity[0]), float(equity[-1])
+    n = len(equity) - 1
+    if v0 <= 0 or vN <= 0 or n <= 0:
+        return -1.0
+    log_growth = (ann_factor / n) * math.log(vN / v0)
+    log_growth = max(-50.0, min(50.0, log_growth))
+    return float(math.expm1(log_growth))
+
+
+def _compute_logreturn(equity: list[float]) -> float:
+    """Total log-return of an episode: ``ln(final / initial)``.
+
+    Stable selection metric: length- and annualization-free, so — unlike CAGR —
+    it does NOT raise a short episode's growth to a huge power. CAGR on ~1-week
+    validation episodes swings over ~20 orders of magnitude, so its argmax picks
+    whichever episode got luckiest (and favors high-variance bang-bang policies).
+    The mean of this per-episode value is monotonic with compound growth but
+    bounded and noise-robust, so model selection tracks genuine performance.
+    """
+    if len(equity) < 2:
+        return 0.0
+    v0, vN = float(equity[0]), float(equity[-1])
+    if v0 <= 0 or vN <= 0:
+        return -1.0
+    return float(math.log(vN / v0))
+
+
 def _scalar_bool(x) -> bool:
     arr = np.asarray(x)
     if arr.size == 0:
@@ -127,6 +164,7 @@ class SharpeEvalCallback(BaseCallback):
         early_stopping: bool = False,
         patience: int = 5,
         min_delta: float = 0.0,
+        selection_metric: str = "sharpe",
     ):
         super().__init__(verbose)
         self.eval_env = eval_env
@@ -136,8 +174,27 @@ class SharpeEvalCallback(BaseCallback):
         self.ann_factor = ann_factor
         self.log_path = log_path
 
+        # Which validation metric drives best-checkpoint selection + early
+        # stopping. STABLE options (recommended):
+        #   "logreturn" -> mean per-episode total log-return ln(final/initial)
+        #   "median_fv" -> median per-episode FinalValue (robust to one lucky spike)
+        #   "sharpe"    -> mean per-episode annualized Sharpe
+        # "cagr" is kept as an ALIAS of "logreturn" (the raw annualized CAGR is
+        # explosive on short episodes and must NOT drive selection). All metrics
+        # are computed every eval; only the selected one is compared.
+        self.selection_metric = str(selection_metric or "logreturn").lower()
+        self.best_score = -np.inf
         self.best_sharpe = -np.inf
+        self.best_cagr = -np.inf
+        self.best_logreturn = -np.inf
         self.eval_history: list[dict] = []
+
+        # Outcome bookkeeping surfaced in the live grid view / run_summary.json:
+        # which step the best checkpoint came from, its validation final value,
+        # and whether the run was halted early by the overfitting guard below.
+        self.best_step = 0
+        self.best_final_value: float | None = None
+        self.stopped_early = False
 
         # Early stopping (overfitting guard): stop when validation Sharpe fails
         # to improve by > min_delta for `patience` consecutive evaluations.
@@ -156,34 +213,44 @@ class SharpeEvalCallback(BaseCallback):
             return True
         self._last_trigger = self.num_timesteps
 
-        avg_sharpe, avg_reward, avg_fv = self.evaluate()
+        aggs = self.evaluate()
+        score = self._select_score(aggs)
 
         record = {
             "timestep": self.num_timesteps,
-            "sharpe_mean": avg_sharpe,
-            "reward_mean": avg_reward,
-            "final_value_mean": avg_fv,
+            "sharpe_mean": aggs["sharpe"],
+            "logreturn_mean": aggs["logreturn"],
+            "final_value_mean": aggs["final_value"],
+            "final_value_median": aggs["final_value_median"],
+            "cagr_mean": aggs["cagr"],
+            "reward_mean": aggs["reward"],
+            "selection_metric": self.selection_metric,
         }
         self.eval_history.append(record)
 
-        improved = avg_sharpe > self.best_sharpe + self.min_delta
+        improved = score > self.best_score + self.min_delta
         if improved:
-            self.best_sharpe = avg_sharpe
+            self.best_score = score
+            self.best_sharpe = aggs["sharpe"]
+            self.best_cagr = aggs["cagr"]
+            self.best_logreturn = aggs["logreturn"]
+            self.best_step = int(self.num_timesteps)
+            self.best_final_value = float(aggs["final_value"])
             self._evals_no_improve = 0
-            save_path = os.path.join(self.best_model_save_path, "best_sharpe_model")
-            self.model.save(save_path)
+            self._save_best_checkpoint()
         else:
             self._evals_no_improve += 1
 
         if self.verbose:
             tag = " ★ NEW BEST" if improved else f"  (no improve {self._evals_no_improve}/{self.patience})"
+            sel = self.selection_metric.upper()
             msg = (
                 f"\n{'='*60}\n"
-                f"SHARPE EVAL @ step {self.num_timesteps:,}\n"
-                f"  Avg Sharpe : {avg_sharpe:+.4f}{tag}\n"
-                f"  Avg Reward : {avg_reward:+.4f}\n"
-                f"  Avg FinalV : {avg_fv:.4f}\n"
-                f"  Best Sharpe: {self.best_sharpe:+.4f}\n"
+                f"VAL EVAL @ step {self.num_timesteps:,}  (select on {sel}){tag}\n"
+                f"  Avg Sharpe : {aggs['sharpe']:+.4f}\n"
+                f"  Avg LogRet : {aggs['logreturn']:+.5f}  (Σ net log-returns; stable)\n"
+                f"  FinalV med : {aggs['final_value_median']:.4f}   mean: {aggs['final_value']:.4f}\n"
+                f"  Best {sel:9s}: {self.best_score:+.5f}\n"
                 f"{'='*60}\n"
             )
             sys.stdout.write(msg)
@@ -191,14 +258,16 @@ class SharpeEvalCallback(BaseCallback):
 
         self._log_record(record)
 
-        # Early stopping: validation Sharpe has plateaued/degraded for `patience`
+        # Early stopping: the selected validation metric has plateaued/degraded
+        # for `patience`
         # consecutive evals — the best checkpoint is already saved, so stop here
         # rather than continue into overfitting.
         if self.early_stopping and self.patience > 0 and self._evals_no_improve >= self.patience:
+            self.stopped_early = True
             sys.stdout.write(
-                f"\n⏹  EARLY STOP @ step {self.num_timesteps:,}: validation Sharpe has not "
-                f"improved for {self._evals_no_improve} evals (best={self.best_sharpe:+.4f}). "
-                f"Stopping to avoid overfitting.\n"
+                f"\n⏹  EARLY STOP @ step {self.num_timesteps:,}: validation "
+                f"{self.selection_metric} has not improved for {self._evals_no_improve} "
+                f"evals (best={self.best_score:+.5f}). Stopping to avoid overfitting.\n"
             )
             sys.stdout.flush()
             return False
@@ -209,18 +278,32 @@ class SharpeEvalCallback(BaseCallback):
     # Reusable evaluation (shared by the periodic trigger and interrupts)
     # ------------------------------------------------------------------
 
-    def evaluate(self) -> tuple[float, float, float]:
+    def _select_score(self, aggs: dict) -> float:
+        """Map the configured selection metric to a single (stable) score."""
+        m = self.selection_metric
+        if m in ("logreturn", "logret", "cagr"):   # 'cagr' aliased to stable log-return
+            return aggs["logreturn"]
+        if m in ("median_fv", "median_finalvalue", "medianfv"):
+            return aggs["final_value_median"]
+        if m in ("finalvalue", "fv"):
+            return aggs["final_value"]
+        return aggs["sharpe"]
+
+    def evaluate(self) -> dict:
         """Run ``n_eval_episodes`` full validation episodes on the current model.
 
-        Returns ``(avg_sharpe, avg_reward, avg_final_value)``. Pure measurement —
-        no best-model saving, logging, or early-stop bookkeeping — so it can be
-        reused both by ``_on_step`` and by an external caller running a final
-        eval on an interrupted model.
+        Returns a dict of aggregates: ``sharpe``, ``reward``, ``final_value``,
+        ``final_value_median``, ``cagr`` (display only — explosive), ``logreturn``
+        (stable). Pure measurement — no best-model saving, logging, or early-stop
+        bookkeeping — so it can be reused both by ``_on_step`` and by an external
+        caller running a final eval on an interrupted model.
         """
         # Use train-consistent observation normalization for evaluation.
         _sync_eval_normalization(self.model, self.eval_env)
 
         sharpes = []
+        cagrs = []
+        logrets = []
         mean_rewards = []
         final_values = []
 
@@ -246,22 +329,27 @@ class SharpeEvalCallback(BaseCallback):
                     break
 
             sharpes.append(_compute_sharpe(equity, self.ann_factor))
+            cagrs.append(_compute_cagr(equity, self.ann_factor))
+            logrets.append(_compute_logreturn(equity))
             mean_rewards.append(ep_reward)
             final_values.append(equity[-1])
 
-        return (
-            float(np.mean(sharpes)),
-            float(np.mean(mean_rewards)),
-            float(np.mean(final_values)),
-        )
+        return {
+            "sharpe": float(np.mean(sharpes)),
+            "reward": float(np.mean(mean_rewards)),
+            "final_value": float(np.mean(final_values)),
+            "final_value_median": float(np.median(final_values)),
+            "cagr": float(np.mean(cagrs)),            # display only (explosive)
+            "logreturn": float(np.mean(logrets)),     # stable selection metric
+        }
 
     def _log_record(self, record: dict) -> None:
-        """Append one eval record to ``sharpe_eval.jsonl`` (no-op if no log_path)."""
+        """Append one eval record to ``val_eval.jsonl`` (no-op if no log_path)."""
         if not self.log_path:
             return
         import json
         os.makedirs(self.log_path, exist_ok=True)
-        with open(os.path.join(self.log_path, "sharpe_eval.jsonl"), "a") as f:
+        with open(os.path.join(self.log_path, "val_eval.jsonl"), "a") as f:
             f.write(json.dumps(record) + "\n")
 
     def evaluate_and_log(self, interrupted: bool = False) -> dict:
@@ -272,22 +360,53 @@ class SharpeEvalCallback(BaseCallback):
         (a final Sharpe sweep + checkpoint) instead of discarding the progress
         made since the last periodic eval.
         """
-        avg_sharpe, avg_reward, avg_fv = self.evaluate()
+        aggs = self.evaluate()
+        score = self._select_score(aggs)
         record = {
             "timestep": int(self.num_timesteps),
-            "sharpe_mean": avg_sharpe,
-            "reward_mean": avg_reward,
-            "final_value_mean": avg_fv,
+            "sharpe_mean": aggs["sharpe"],
+            "logreturn_mean": aggs["logreturn"],
+            "final_value_mean": aggs["final_value"],
+            "final_value_median": aggs["final_value_median"],
+            "cagr_mean": aggs["cagr"],
+            "reward_mean": aggs["reward"],
+            "selection_metric": self.selection_metric,
         }
         if interrupted:
             record["interrupted"] = True
         self.eval_history.append(record)
         self._log_record(record)
 
-        if avg_sharpe > self.best_sharpe + self.min_delta:
-            self.best_sharpe = avg_sharpe
-            self.model.save(os.path.join(self.best_model_save_path, "best_sharpe_model"))
+        if score > self.best_score + self.min_delta:
+            self.best_score = score
+            self.best_sharpe = aggs["sharpe"]
+            self.best_cagr = aggs["cagr"]
+            self.best_logreturn = aggs["logreturn"]
+            self.best_step = int(self.num_timesteps)
+            self.best_final_value = float(aggs["final_value"])
+            self._save_best_checkpoint()
         return record
+
+    def _save_best_checkpoint(self) -> None:
+        """Save the current policy AND the matching obs-normalization stats.
+
+        The end-of-training ``*_vecnorm.pkl`` reflects the running mean/std at the
+        LAST step, but the best checkpoint is from mid-training — so eval would
+        otherwise normalize the best policy's observations with stats it never
+        trained under. Snapshotting the training env's VecNormalize here, next to
+        the checkpoint (``best_model_vecnorm.pkl``), keeps the two matched;
+        ``load_obs_normalizer`` prefers the vecnorm whose stem matches the model.
+        """
+        save_path = os.path.join(self.best_model_save_path, "best_model")
+        self.model.save(save_path)
+        try:
+            venv = self.model.get_env()
+            # Duck-type a VecNormalize (has obs_rms + save); plain DummyVecEnv
+            # (normalize_obs=False) has neither, so this is a no-op there.
+            if venv is not None and hasattr(venv, "obs_rms") and hasattr(venv, "save"):
+                venv.save(save_path + "_vecnorm.pkl")
+        except Exception:
+            pass
 
 
 # ============================================================================
