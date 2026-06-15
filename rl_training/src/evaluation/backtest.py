@@ -436,6 +436,47 @@ def backtest_segments(
 # Plotting
 # ---------------------------------------------------------------------------
 
+# Font sizes for the evaluation figures, enlarged so the saved PDFs remain
+# legible when scaled into an A4 thesis.
+_FS_TITLE, _FS_LABEL, _FS_TICK, _FS_LEGEND = 22, 18, 16, 14
+
+
+def _enlarge_fonts(ax):
+    """Enlarge the title, axis-label, tick and legend fonts of ``ax`` for print."""
+    if ax.get_title():
+        ax.title.set_fontsize(_FS_TITLE)
+        ax.title.set_fontweight("bold")
+    ax.xaxis.label.set_fontsize(_FS_LABEL)
+    ax.yaxis.label.set_fontsize(_FS_LABEL)
+    ax.tick_params(labelsize=_FS_TICK)
+    legend = ax.get_legend()
+    if legend is not None:
+        for text in legend.get_texts():
+            text.set_fontsize(_FS_LEGEND)
+
+
+# Cap on points drawn per curve. A 1m equity curve is ~420k points; rendering all
+# of them (repeatedly, across every plot-tree node) is what makes the plotting
+# step slow. Striding to a few thousand points is visually identical at print size.
+_PLOT_MAX_POINTS = 3000
+
+
+def _thin(x, y):
+    """Stride a long (x, y) curve down to ~_PLOT_MAX_POINTS points for fast,
+    legible rendering. The final point is always kept so the ending value of the
+    equity/drawdown curve is exact."""
+    x = np.asarray(x)
+    y = np.asarray(y)
+    n = len(y)
+    if n <= _PLOT_MAX_POINTS:
+        return x, y
+    step = max(1, n // _PLOT_MAX_POINTS)
+    idx = np.arange(0, n, step)
+    if idx[-1] != n - 1:
+        idx = np.append(idx, n - 1)
+    return x[idx], y[idx]
+
+
 def plot_equity_curves(
     curves: dict[str, pd.Series],
     title: str = "Equity Curves",
@@ -470,14 +511,14 @@ def plot_equity_curves(
     for label, ec in curves.items():
         if x_axis == "fraction":
             x = np.linspace(0.0, 100.0, len(ec)) if len(ec) > 1 else np.zeros(len(ec))
-            ax.plot(x, ec.values, label=label, linewidth=2)
+            ax.plot(*_thin(x, ec.values), label=label, linewidth=2)
         elif (x_axis == "calendar" and timestamps and label in timestamps
               and len(timestamps[label]) == len(ec)):
             s = sampling[label] if isinstance(sampling, dict) and label in sampling else sampling
             if isinstance(s, dict):
                 s = "1m"
             x = _calendar_days_x(timestamps[label], s)
-            ax.plot(x, ec.values, label=label, linewidth=2)
+            ax.plot(*_thin(x, ec.values), label=label, linewidth=2)
         elif timestamps and label in timestamps:
             ts = timestamps[label]
             # Convert timestamps to days since the earliest timestamp
@@ -489,7 +530,7 @@ def plot_equity_curves(
                 ec_vals = ec.values[:min_len]
             else:
                 ec_vals = ec.values
-            ax.plot(days, ec_vals, label=label, linewidth=2)
+            ax.plot(*_thin(days, ec_vals), label=label, linewidth=2)
         else:
             # Fallback to bar-based x-axis
             s = sampling[label] if isinstance(sampling, dict) and label in sampling else sampling
@@ -497,7 +538,7 @@ def plot_equity_curves(
                 s = "1m"
             bars_per_day = annualize_factor(str(s)) / 365
             days = np.arange(len(ec)) / bars_per_day
-            ax.plot(days, ec.values, label=label, linewidth=2)
+            ax.plot(*_thin(days, ec.values), label=label, linewidth=2)
 
     ax.axhline(1.0, color="gray", ls=":", alpha=0.4)
     ax.set_title(title, fontsize=14, fontweight="bold")
@@ -505,6 +546,7 @@ def plot_equity_curves(
     ax.set_ylabel("Portfolio Value")
     ax.legend(fontsize=11)
     ax.grid(True, alpha=0.25)
+    _enlarge_fonts(ax)
     plt.tight_layout()
 
     if save_path:
@@ -684,10 +726,10 @@ def plot_comparison(
         eq_curves.append(baseline_result["equity_curve"])
     for i, r in enumerate(all_results):
         d = _xv(len(r["equity_curve"]), r)
-        ax.plot(d, r["equity_curve"].values, label=labels[i], color=palette[i], ls=r.get("linestyle", "-"), lw=2)
+        ax.plot(*_thin(d, r["equity_curve"].values), label=labels[i], color=palette[i], ls=r.get("linestyle", "-"), lw=2)
     if baseline_result:
         d = _xv(len(baseline_result["equity_curve"]), baseline_result)
-        ax.plot(d, baseline_result["equity_curve"].values, label=baseline_result["model_name"], color="gray", ls="--", lw=2)
+        ax.plot(*_thin(d, baseline_result["equity_curve"].values), label=baseline_result["model_name"], color="gray", ls="--", lw=2)
     ax.axhline(1.0, color="gray", ls=":", alpha=0.4)
     # Y-axis: by default a LINEAR axis showing indexed performance as a percent
     # of starting capital (equity is indexed to 1.0 = 100%), with the view
@@ -718,6 +760,7 @@ def plot_comparison(
     ax.set_ylabel(ylabel)
     ax.legend()
     ax.grid(True, alpha=0.25)
+    _enlarge_fonts(ax)
     plt.tight_layout()
     _pfx = f"{name_prefix}_" if name_prefix else ""
     if save_dir:
@@ -732,18 +775,19 @@ def plot_comparison(
         ec = r["equity_curve"]
         dd = (ec / ec.cummax() - 1) * 100
         d = _xv(len(dd), r)
-        ax.plot(d, dd.values, label=labels[i], color=palette[i], lw=2)
+        ax.plot(*_thin(d, dd.values), label=labels[i], color=palette[i], lw=2)
     if baseline_result:
         ec = baseline_result["equity_curve"]
         dd = (ec / ec.cummax() - 1) * 100
         d = _xv(len(dd), baseline_result)
-        ax.plot(d, dd.values, label=baseline_result["model_name"], color="gray", ls="--", lw=2)
+        ax.plot(*_thin(d, dd.values), label=baseline_result["model_name"], color="gray", ls="--", lw=2)
     ax.axhline(0, color="black", lw=1, alpha=0.5)
     ax.set_title("Drawdown (%)", fontsize=14, fontweight="bold")
     ax.set_xlabel(x_label)
     ax.set_ylabel("Drawdown (%)")
     ax.legend()
     ax.grid(True, alpha=0.25)
+    _enlarge_fonts(ax)
     plt.tight_layout()
     if save_dir:
         fig2.savefig(f"{save_dir}/{_pfx}drawdown_comparison.pdf", bbox_inches="tight")
@@ -760,7 +804,7 @@ def plot_comparison(
             continue
         rm = act.rolling(window=roll_win, min_periods=1).mean()
         d = _xv(len(rm), r)
-        ax.plot(d, rm.values, label=labels[i], color=palette[i], lw=2)
+        ax.plot(*_thin(d, rm.values), label=labels[i], color=palette[i], lw=2)
     ax.axhline(0, color="black", lw=1.5, alpha=0.5, label="Neutral")
     ax.set_ylim(-1.1, 1.1)
     ax.set_title("Trading Actions (1-day rolling mean)", fontsize=14, fontweight="bold")
@@ -768,6 +812,7 @@ def plot_comparison(
     ax.set_ylabel("Action")
     ax.legend()
     ax.grid(True, alpha=0.25)
+    _enlarge_fonts(ax)
     plt.tight_layout()
     if save_dir:
         fig3.savefig(f"{save_dir}/{_pfx}actions_comparison.pdf", bbox_inches="tight")

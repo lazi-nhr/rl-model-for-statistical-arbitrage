@@ -46,7 +46,7 @@ CONFIG = {
         "beta_clip": None,  # optional cap on |beta| used for sizing (None = no cap)
 
         # Trading frequencies; coarser frequencies are resampled from the 1m base.
-        "frequency": ["1m", "5m", "30m"],
+        "frequency": ["1m"],
 
         "action_space_type": "continuous",
 
@@ -286,11 +286,13 @@ CONFIG = {
         "beta_variant_names": {True: "beta", False: "standard"},
         "eval_reward_types": None,    # None => all present
         "eval_beta_variants": None,   # None => all present
-        # Cap on the number of (pair, interval) segments back-tested per frequency.
-        # The backtest is sequential (each step needs the prior position), so 1m is
-        # by far the heaviest; the cap keeps the evaluation tractable while spreading
-        # the chosen segments evenly across pairs and dates. None/0 = use all.
-        "eval_max_segments": {"1m": 30, "5m": 150, "30m": 300, "default": 150},
+        # Maximum number of (pair, interval) segments back-tested per frequency.
+        # The test period contains roughly 294 (pair, day) segments, so a cap of 300
+        # evaluates the full test set at every frequency. The backtest is sequential
+        # (each step needs the prior position), so the 1m evaluation is by far the
+        # heaviest in wall-clock; lower this only to trade fidelity for speed.
+        # None or 0 also uses all segments.
+        "eval_max_segments": {"1m": 300, "5m": 300, "30m": 300, "default": 300},
         # Run the per-model backtests across processes (shared test tensors via
         # memmap); False uses the sequential path.
         "parallel_eval": True,
