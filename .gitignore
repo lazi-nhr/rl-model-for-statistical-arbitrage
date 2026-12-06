@@ -25,8 +25,6 @@ data_production/
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
-# csv table
-.csv
 
 # macOS
 **/.DS_Store
@@ -47,14 +45,18 @@ data_cache/
 cointegration_cache/
 binance_data/
 
-# Output files
-reports/
-models/
+# Output files (anchored so src/models/ is NOT ignored)
+/rl_training/reports/*
+!/rl_training/reports/results_*.csv
+!/rl_training/reports/results_*.json
+/rl_training/models/
 results/
 tb/
 tb_logs/
 
-archive/
+# archive: keep only the licence
+/archive/*
+!/archive/LICENSE
+/rl_training/archive/
 
 d3rlpy_logs/
-./data_cache
